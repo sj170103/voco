@@ -1,2 +1,16 @@
 #문서
-**/docs/
+**/docs
+
+/backend/src/voco/colab_legacy.py
+
+
+# Python backend venv
+backend/.venv/
+venv/
+
+# Python 캐시
+**/__pycache__/
+*.py[cod]
+
+# Node
+**/node_modules/
