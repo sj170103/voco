@@ -8,6 +8,9 @@
 .venv/
 venv/
 backend/.venv/
+backend/venv/
+
+
 
 # Python 캐시
 **/__pycache__/
