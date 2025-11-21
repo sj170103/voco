@@ -1,16 +1,26 @@
 #문서
 **/docs
 
+# 코랩용레거시코드
 /backend/src/voco/colab_legacy.py
 
-
-# Python backend venv
-backend/.venv/
+# Python 가상환경
+.venv/
 venv/
+backend/.venv/
 
 # Python 캐시
 **/__pycache__/
 *.py[cod]
 
 # Node
+node_modules/
 **/node_modules/
+
+# docs 폴더
+docs/
+**/docs/
+
+# 환경설정 / 비밀키
+.env
+backend/.env
