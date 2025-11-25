@@ -14,9 +14,10 @@ except ImportError:  # pragma: no cover - optional dependency guard
 
 from .audio_preprocess import preprocess_audio_and_get_stats
 from .config import DEFAULT_MODEL_PATH, Settings, load_settings
-from .llm_client import DEFAULT_FALLBACK_MESSAGE
+from .llm_client import DEFAULT_FALLBACK_MESSAGE, get_llm_feedback
 from .schemas import AnalysisResult, ChunkSummary
 from .scoring import grade_from_probability, karaoke_score
+from .visualization import plot_user_friendly_dashboard
 
 
 def _custom_objects() -> Dict[str, object]:
@@ -149,12 +150,57 @@ def predict_with_attention_output(
         grade = "NO_VOCAL"
         score = 0
 
-    feedback = DEFAULT_FALLBACK_MESSAGE
+        # Generate user-friendly dashboard image
+    import uuid
 
-    return AnalysisResult(
+    static_dir = settings.base_dir / "static" / "dashboards"
+    static_dir.mkdir(parents=True, exist_ok=True)
+
+    dashboard_filename = f"user_dashboard_{uuid.uuid4()}.png"
+    dashboard_path = static_dir / dashboard_filename
+
+    # ChunkSummary -> dict 로 변환
+    chunk_info_dicts = [
+        {
+            "chunk_id": c.chunk_id,
+            "start_time": c.start_time,
+            "end_time": c.end_time,
+            "label": c.label,
+            "attention": c.attention,
+            "stats": c.stats,
+        }
+        for c in chunk_summaries
+    ]
+
+    try:
+        plot_user_friendly_dashboard(
+            chunk_info=chunk_info_dicts,
+            overall_score=score,
+            output_path=dashboard_path,
+            settings=settings,
+        )
+        dashboard_url: Optional[str] = f"/static/dashboards/{dashboard_filename}"
+    except Exception as e:
+        print(f"Visualization Error: {e}")
+        dashboard_url = None
+
+
+    # Create result object with placeholder feedback
+    result = AnalysisResult(
         grade=grade,
         score=score,
         prob=avg_prob,
-        feedback=feedback,
+        feedback="",
+        dashboard_url=dashboard_url,
         chunk_summary=chunk_summaries,
     )
+
+    # Generate feedback using the result object
+    # We pass the filename part of the path for the prompt
+    filename = Path(audio_path).name
+    feedback = get_llm_feedback(result, filename)
+    
+    # Update feedback
+    result.feedback = feedback
+
+    return result

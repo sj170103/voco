@@ -1,11 +1,16 @@
-﻿from __future__ import annotations
-
+﻿from pathlib import Path
+from typing import Optional
 import os
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
+
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
+load_dotenv(dotenv_path=BASE_DIR / ".env")
+
+print(f"Loading settings from {BASE_DIR}")
+print(f"GEMINI_API_KEY present: {bool(os.getenv('GEMINI_API_KEY'))}")
+
 DEFAULT_MODEL_PATH = BASE_DIR / "models" / "best_model.h5"
 
 # Audio defaults (Colab-legacy parity)
@@ -25,6 +30,7 @@ DEFAULT_SOSO_THRESHOLD = 0.25
 
 @dataclass
 class Settings:
+    base_dir: Path = BASE_DIR
     model_path: Path = DEFAULT_MODEL_PATH
     gemini_api_key: Optional[str] = None
     sample_rate: int = DEFAULT_SAMPLE_RATE

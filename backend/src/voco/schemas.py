@@ -21,4 +21,5 @@ class AnalysisResult:
     score: float
     prob: float
     feedback: str
+    dashboard_url: Optional[str] = None
     chunk_summary: List[ChunkSummary] = field(default_factory=list)
