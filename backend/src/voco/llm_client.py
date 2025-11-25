@@ -31,7 +31,8 @@ def get_llm_feedback(result: AnalysisResult, filename: str = "audio.wav") -> str
                 '{filename}' 오디오 분석 데이터를 참고하여 노래에 대한 종합적인 피드백을 작성해주세요.
 
                 **지침 요약:**
-                - 보컬이 감지된 청크만 반영하세요.
+                - **'간주 (노래 없음)' 구간은 가수가 쉬는 구간이므로 노래 실력을 평가하지 마세요.**
+                - 보컬이 감지된 구간(GOOD, SOSO, BAD)에 대해서만 피드백을 제공하세요.
                 - 전체 피드백은 최대 500토큰 내에서 자연스럽게 마무리되도록 작성해 주세요.
                 - 시간 구간은 기계적으로 나열하지 말고, 필요할 경우 "30초~40초 구간"처럼 자연스럽게 언급하세요.
                 - 전체 예측결과에 따라 GOOD은 칭찬 중심, BAD는 따뜻한 조언 중심, SOSO는 균형 있게 작성해주세요.
@@ -44,11 +45,12 @@ def get_llm_feedback(result: AnalysisResult, filename: str = "audio.wav") -> str
 
                 🎧 예측 결과: {result.grade} (GOOD 확률 평균: {result.prob:.2f})
                 🎤 노래방 점수: {result.score}점
-
+                
              """
 
     for chunk in result.chunk_summary:
         if chunk.label == 'NO_VOCAL':
+            prompt += f"- 청크 {chunk.chunk_id} ({chunk.start_time:.0f}~{chunk.end_time:.0f}초): 간주 (노래 없음)\n"
             continue
 
         # Extract stats safely

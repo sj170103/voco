@@ -106,21 +106,72 @@ def predict_with_attention_output(
     chunk_summaries: List[ChunkSummary] = []
     vocal_probs: List[float] = []
 
+    # Prepare batch inputs
+    mel_batch = []
+    chroma_batch = []
+    rms_batch = []
+    chunk_stats = []
+    
     for chunk in chunks:
         mel, chroma, rms = chunk["inputs"]
-        stats = chunk["stats"]
-        inputs = [np.expand_dims(mel, 0), np.expand_dims(chroma, 0), np.expand_dims(rms, 0)]
+        mel_batch.append(mel)
+        chroma_batch.append(chroma)
+        rms_batch.append(rms)
+        chunk_stats.append(chunk["stats"])
 
-        pred_value = float(np.squeeze(model.predict(inputs, verbose=0)))
+    # Convert to numpy arrays for batch processing
+    # Inputs shape: (batch_size, height, width, channels)
+    # We need to stack them: [batch_mel, batch_chroma, batch_rms]
+    X_mel = np.array(mel_batch)
+    X_chroma = np.array(chroma_batch)
+    X_rms = np.array(rms_batch)
+    
+    # Batch prediction
+    # model.predict expects a list of inputs if the model has multiple inputs
+    # Batch size 32 is a safe default
+    batch_size = 32
+    predictions = model.predict([X_mel, X_chroma, X_rms], batch_size=batch_size, verbose=0)
+    
+    # Handle output shape: model.predict might return (N, 1) or (N,)
+    predictions = np.squeeze(predictions)
+    if predictions.ndim == 0:
+        predictions = np.array([predictions])
+
+    # Attention extraction (if applicable)
+    attention_scores = [None] * len(chunks)
+    if attention_extractor is not None:
+        try:
+            # We only need attention for chunks that are likely vocal, but for batching simplicity
+            # we can run it on all and filter later, OR mask it. 
+            # Running on all is faster than selective batching usually, unless vocal ratio is very low.
+            # Let's run on all for simplicity and speed of implementation.
+            att_outputs = attention_extractor.predict([X_mel, X_chroma, X_rms], batch_size=batch_size, verbose=0)
+            # att_outputs shape: (batch_size, time_steps, units) or similar
+            # We want mean absolute attention per sample
+            # axis=(1, 2) if 3D, axis=1 if 2D. 
+            # Let's check the shape safely.
+            if att_outputs.ndim == 3:
+                # (batch, time, units) -> mean over time and units
+                att_means = np.mean(np.abs(att_outputs), axis=(1, 2))
+            elif att_outputs.ndim == 2:
+                att_means = np.mean(np.abs(att_outputs), axis=1)
+            else:
+                att_means = np.mean(np.abs(att_outputs))
+                
+            attention_scores = [float(x) for x in att_means]
+        except Exception as e:
+            print(f"Batch attention extraction failed: {e}")
+            # Fallback to None
+            pass
+
+    # Process results
+    for i, chunk in enumerate(chunks):
+        pred_value = float(predictions[i])
+        stats = chunk_stats[i]
+        
         label, is_vocal = _decide_label(pred_value, stats["rms_mean"], stats["chroma_std"], settings)
-
-        attention_score = None
-        if is_vocal and attention_extractor is not None:
-            try:
-                attention_output = attention_extractor.predict(inputs, verbose=0)
-                attention_score = float(np.mean(np.abs(attention_output)))
-            except Exception:
-                attention_score = None
+        
+        att_score = attention_scores[i] if is_vocal else None
 
         if is_vocal:
             vocal_probs.append(pred_value)
@@ -132,7 +183,7 @@ def predict_with_attention_output(
                 end_time=chunk["end_time"],
                 label=label,
                 confidence=pred_value if is_vocal else 0.0,
-                attention=[attention_score] if attention_score is not None else None,
+                attention=[att_score] if att_score is not None else None,
                 stats=stats,
             )
         )

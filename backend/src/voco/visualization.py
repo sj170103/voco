@@ -114,7 +114,7 @@ def plot_user_friendly_dashboard(
             "GOOD": ("#4caf50", "좋음"),
             "SOSO": ("#ffb300", "보통"),
             "BAD": ("#e53935", "아쉬움"),
-            "NO_VOCAL": ("#bdbdbd", "무음"),
+            "NO_VOCAL": ("#eeeeee", "간주중"),
         }
 
         for d in chunk_info:
@@ -203,6 +203,7 @@ def plot_analysis_dashboard(
             color = 'lightgray'
             alpha = 0.4
             text_color = 'black'
+            label = "Interlude"
 
         ax0.axvspan(start_time, end_time, color=color, alpha=alpha, lw=0)
         ax0.axvline(start_time, color=color, linestyle='--', linewidth=1)

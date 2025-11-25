@@ -96,33 +96,82 @@ export default function ResultScreen() {
     };
 
     const renderFeedback = (text: string) => {
-        const regex = /(\d+)(?:~(\d+))?초/g;
+        // 1. Split by timestamps first
+        const timeRegex = /(\d+(?:~\d+)?초(?:부터\s*\d+초)?)/g;
         const parts = [];
         let lastIndex = 0;
         let match;
 
-        while ((match = regex.exec(text)) !== null) {
-            if (match.index > lastIndex) {
-                parts.push(<Text key={lastIndex} style={styles.feedbackText}>{text.substring(lastIndex, match.index)}</Text>);
+        // Helper to process text for bold formatting
+        const processText = (content: string, keyPrefix: string) => {
+            const boldRegex = /\*\*(.*?)\*\*/g;
+            const subParts = [];
+            let lastSubIndex = 0;
+            let subMatch;
+
+            while ((subMatch = boldRegex.exec(content)) !== null) {
+                if (subMatch.index > lastSubIndex) {
+                    subParts.push(
+                        <Text key={`${keyPrefix}-${lastSubIndex}`} style={styles.feedbackText}>
+                            {content.substring(lastSubIndex, subMatch.index)}
+                        </Text>
+                    );
+                }
+                subParts.push(
+                    <Text key={`${keyPrefix}-${subMatch.index}-bold`} style={[styles.feedbackText, styles.boldText]}>
+                        {subMatch[1]}
+                    </Text>
+                );
+                lastSubIndex = boldRegex.lastIndex;
             }
 
-            const startTime = parseInt(match[1], 10);
+            if (lastSubIndex < content.length) {
+                subParts.push(
+                    <Text key={`${keyPrefix}-last`} style={styles.feedbackText}>
+                        {content.substring(lastSubIndex)}
+                    </Text>
+                );
+            }
+            return subParts;
+        };
+
+        while ((match = timeRegex.exec(text)) !== null) {
+            // Process text before the timestamp
+            if (match.index > lastIndex) {
+                const textPart = text.substring(lastIndex, match.index);
+                parts.push(...processText(textPart, `text-${lastIndex}`));
+            }
+
+            // Process the timestamp link
             const fullMatch = match[0];
+            // Extract numbers for seeking (using the first number found)
+            const numberMatch = /(\d+)/.exec(fullMatch);
+            const startTime = numberMatch ? parseInt(numberMatch[1], 10) : 0;
 
             parts.push(
-                <TouchableOpacity key={match.index} onPress={() => seekTo(startTime)}>
-                    <Text style={styles.linkText}>{fullMatch}</Text>
-                </TouchableOpacity>
+                <Text
+                    key={`link-${match.index}`}
+                    style={styles.linkText}
+                    onPress={() => seekTo(startTime)}
+                >
+                    {fullMatch}
+                </Text>
             );
 
-            lastIndex = regex.lastIndex;
+            lastIndex = timeRegex.lastIndex;
         }
 
+        // Process remaining text
         if (lastIndex < text.length) {
-            parts.push(<Text key={lastIndex} style={styles.feedbackText}>{text.substring(lastIndex)}</Text>);
+            const textPart = text.substring(lastIndex);
+            parts.push(...processText(textPart, `text-${lastIndex}`));
         }
 
-        return <View style={styles.feedbackContainer}>{parts}</View>;
+        return (
+            <Text style={styles.feedbackParagraph}>
+                {parts}
+            </Text>
+        );
     };
 
     if (!data) {
@@ -254,19 +303,20 @@ const styles = StyleSheet.create({
         padding: 15,
         borderRadius: 10,
     },
-    feedbackContainer: {
-        flexDirection: 'row',
-        flexWrap: 'wrap',
-        alignItems: 'center',
-    },
-    feedbackText: {
-        fontSize: 16,
+    feedbackParagraph: {
         lineHeight: 24,
         color: '#FFFFFF',
     },
+    feedbackText: {
+        fontSize: 16,
+        color: '#FFFFFF',
+    },
+    boldText: {
+        fontWeight: 'bold',
+        color: '#FFD700', // Gold color for emphasis
+    },
     linkText: {
         fontSize: 16,
-        lineHeight: 24,
         color: '#2196F3',
         fontWeight: 'bold',
         textDecorationLine: 'underline',
