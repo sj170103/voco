@@ -92,15 +92,17 @@ def plot_user_friendly_dashboard(
         va="center",
     )
 
-    # 시간축 타임라인
-    ax_timeline.set_title("노래 진행 구간별 평가")
+    # 시간축 타임라인 (Heatmap 스타일)
+    ax_timeline.set_title("상세 분석 (Heatmap)")
     ax_timeline.set_xlabel("시간 (초)")
-    ax_timeline.set_yticks([])
+    ax_timeline.set_yticks([0.5, 1.5, 2.5])
+    ax_timeline.set_yticklabels(["박자 (Rhythm)", "성량 (Volume)", "음정 (Pitch)"])
+    ax_timeline.set_ylim(0, 3)
 
     if not chunk_info:
         ax_timeline.text(
             0.5,
-            0.5,
+            1.5,
             "분석된 구간이 없습니다.",
             transform=ax_timeline.transAxes,
             ha="center",
@@ -110,43 +112,38 @@ def plot_user_friendly_dashboard(
         total_end = max(float(d["end_time"]) for d in chunk_info)
         ax_timeline.set_xlim(0, total_end)
 
-        label_to_style = {
-            "GOOD": ("#4caf50", "좋음"),
-            "SOSO": ("#ffb300", "보통"),
-            "BAD": ("#e53935", "아쉬움"),
-            "NO_VOCAL": ("#eeeeee", "간주중"),
+        # Color mapping
+        LEVEL_COLORS = {
+            "LOW": "#2196F3",   # Blue
+            "MID": "#4CAF50",   # Green
+            "HIGH": "#F44336",  # Red
+            None: "#E0E0E0"     # Gray (Unknown)
         }
-
+        
+        # Draw bars
         for d in chunk_info:
             start = float(d["start_time"])
-            end = float(d["end_time"])
-            label = d.get("label", "NO_VOCAL")
-            color, label_ko = label_to_style.get(label, ("#bdbdbd", "기타"))
+            duration = float(d["end_time"]) - start
+            
+            # Pitch (Top row, y=2)
+            pitch_color = LEVEL_COLORS.get(d.get("pitch_level"), "#E0E0E0")
+            ax_timeline.barh(2.5, duration, left=start, height=0.8, color=pitch_color, edgecolor='white')
+            
+            # Volume (Middle row, y=1)
+            volume_color = LEVEL_COLORS.get(d.get("volume_level"), "#E0E0E0")
+            ax_timeline.barh(1.5, duration, left=start, height=0.8, color=volume_color, edgecolor='white')
+            
+            # Rhythm (Bottom row, y=0)
+            tempo_color = LEVEL_COLORS.get(d.get("tempo_level"), "#E0E0E0")
+            ax_timeline.barh(0.5, duration, left=start, height=0.8, color=tempo_color, edgecolor='white')
 
-            ax_timeline.axvspan(start, end, color=color, alpha=0.6)
-            ax_timeline.text(
-                (start + end) / 2,
-                0.5,
-                label_ko,
-                ha="center",
-                va="center",
-                fontsize=9,
-                color="black",
-                transform=ax_timeline.get_xaxis_transform(),
-            )
-
-        legend_handles: List[Patch] = []
-        for key, (color, label_ko) in label_to_style.items():
-            if any(d.get("label") == key for d in chunk_info):
-                legend_handles.append(Patch(facecolor=color, label=label_ko))
-
-        if legend_handles:
-            ax_timeline.legend(
-                handles=legend_handles,
-                loc="upper center",
-                bbox_to_anchor=(0.5, 1.25),
-                ncol=len(legend_handles),
-            )
+        # Add Legend
+        legend_elements = [
+            Patch(facecolor=LEVEL_COLORS["LOW"], label='Low (낮음/차분함)'),
+            Patch(facecolor=LEVEL_COLORS["MID"], label='Mid (보통)'),
+            Patch(facecolor=LEVEL_COLORS["HIGH"], label='High (높음/강함)'),
+        ]
+        ax_timeline.legend(handles=legend_elements, loc='upper center', bbox_to_anchor=(0.5, 1.25), ncol=3)
 
     plt.tight_layout()
     plt.savefig(output_path, dpi=200, bbox_inches="tight")
@@ -257,39 +254,28 @@ def plot_analysis_dashboard(
     ax1.set_xlabel('Time (s)')
 
     # ─────────────────────────────
-    # 3. Statistics Comparison (Bar Chart)
+    # 3. Pitch & Volume per Chunk
     ax2 = axes[2]
-    ax2.text(0.5, 1.10, "Volume, pitch, and tone balance",
-            transform=ax2.transAxes, fontsize=12, ha='center', va='bottom')
+    ax2.text(0.5, 1.10, "음 높낮이와 소리 크기 변화",
+             transform=ax2.transAxes, fontsize=12, ha="center", va="bottom")
 
-    chunk_ids = [d['chunk_id'] for d in chunk_info]
-    
-    # Extract stats safely
-    mel_means = []
-    chroma_means = []
-    rms_means = []
-    
-    for d in chunk_info:
-        stats = d.get('stats') or {}
-        mel_means.append(stats.get('mel_mean', 0.0))
-        chroma_means.append(stats.get('chroma_mean', 0.0))
-        rms_means.append(stats.get('rms_mean', 0.0))
+    times = [(d["start_time"] + d["end_time"]) / 2 for d in chunk_info]
+    f0_means = [d["stats"].get("f0_mean", 0.0) for d in chunk_info]
+    rms_means = [d["stats"].get("rms_mean", 0.0) for d in chunk_info]
 
-    bar_width = 0.25
-    r1 = np.arange(len(chunk_ids))
-    r2 = [x + bar_width for x in r1]
-    r3 = [x + bar_width * 2 for x in r1]
+    line1, = ax2.plot(times, f0_means, marker="o", label="평균 음높이(f0, Hz)", color="blue")
+    ax2.set_ylabel("Pitch (Hz)")
 
-    ax2.bar(r1, mel_means, color='purple', width=bar_width, edgecolor='grey', label='Mel Mean (dB)')
-    ax2.bar(r2, chroma_means, color='orange', width=bar_width, edgecolor='grey', label='Chroma Mean')
-    ax2.bar(r3, rms_means, color='green', width=bar_width, edgecolor='grey', label='RMS Mean')
+    ax2b = ax2.twinx()
+    line2, = ax2b.plot(times, rms_means, marker="s", linestyle="--", label="평균 볼륨(RMS)", color="red")
+    ax2b.set_ylabel("Volume (RMS)")
 
-    ax2.set_xlabel('Chunk ID')
-    ax2.set_ylabel('Value')
-    ax2.set_title('Audio Feature Statistics per Chunk')
-    ax2.set_xticks([r + bar_width for r in range(len(chunk_ids))])
-    ax2.set_xticklabels(chunk_ids)
-    ax2.legend()
+    ax2.set_xlabel("Time (s)")
+    ax2.set_title("구간별 음높이 / 볼륨 변화")
+
+    lines = [line1, line2]
+    labels = [l.get_label() for l in lines]
+    ax2.legend(lines, labels, loc="upper right")
 
     plt.tight_layout()
     plt.savefig(output_path, dpi=300, bbox_inches='tight')

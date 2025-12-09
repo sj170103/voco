@@ -20,8 +20,8 @@ DEFAULT_HOP_LENGTH = 512
 DEFAULT_CHUNK_DURATION = 10  # seconds
 
 # Detection thresholds
-DEFAULT_RMS_NO_VOCAL_THRESHOLD = 0.015
-DEFAULT_CHROMA_STD_BACKGROUND_THRESHOLD = 0.15
+DEFAULT_RMS_NO_VOCAL_THRESHOLD = 0.02
+DEFAULT_CHROMA_STD_BACKGROUND_THRESHOLD = 0.13
 
 # Grade thresholds
 DEFAULT_GOOD_THRESHOLD = 0.6
@@ -37,10 +37,12 @@ class Settings:
     n_mels: int = DEFAULT_N_MELS
     hop_length: int = DEFAULT_HOP_LENGTH
     chunk_duration: int = DEFAULT_CHUNK_DURATION
-    rms_no_vocal_threshold: float = DEFAULT_RMS_NO_VOCAL_THRESHOLD
-    chroma_std_background_threshold: float = DEFAULT_CHROMA_STD_BACKGROUND_THRESHOLD
+    rms_no_vocal_threshold: float = 0.02
+    chroma_std_background_threshold: float = 0.13
     good_threshold: float = DEFAULT_GOOD_THRESHOLD
     soso_threshold: float = DEFAULT_SOSO_THRESHOLD
+    zcr_threshold: float = 0.03
+    flatness_threshold: float = 0.05
 
 
 def _int_env(name: str, default: int) -> int:
@@ -65,10 +67,12 @@ def load_settings() -> Settings:
         n_mels=_int_env("AUDIO_N_MELS", DEFAULT_N_MELS),
         hop_length=_int_env("AUDIO_HOP_LENGTH", DEFAULT_HOP_LENGTH),
         chunk_duration=_int_env("AUDIO_CHUNK_DURATION", DEFAULT_CHUNK_DURATION),
-        rms_no_vocal_threshold=_float_env("RMS_NO_VOCAL_THRESHOLD", DEFAULT_RMS_NO_VOCAL_THRESHOLD),
+        rms_no_vocal_threshold=_float_env("RMS_NO_VOCAL_THRESHOLD", 0.02),
         chroma_std_background_threshold=_float_env(
-            "CHROMA_STD_BACKGROUND_THRESHOLD", DEFAULT_CHROMA_STD_BACKGROUND_THRESHOLD
+            "CHROMA_STD_BACKGROUND_THRESHOLD", 0.15
         ),
         good_threshold=_float_env("GOOD_THRESHOLD", DEFAULT_GOOD_THRESHOLD),
         soso_threshold=_float_env("SOSO_THRESHOLD", DEFAULT_SOSO_THRESHOLD),
+        zcr_threshold=_float_env("ZCR_THRESHOLD", 0.06),
+        flatness_threshold=_float_env("FLATNESS_THRESHOLD", 0.05),
     )

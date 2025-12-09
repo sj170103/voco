@@ -1,0 +1,15 @@
+demucs
+librosa
+numpy
+pydantic
+fastapi
+uvicorn
+python-multipart
+requests
+python-dotenv
+openai
+groq
+google-generativeai
+matplotlib
+torch
+torchaudio

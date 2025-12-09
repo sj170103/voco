@@ -4,20 +4,27 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import torch
 
 try:
     import tensorflow as tf  # type: ignore
     from tensorflow.keras.models import Model  # type: ignore
-except ImportError:  # pragma: no cover - optional dependency guard
+except ImportError as e:  # pragma: no cover - optional dependency guard
+    print(f"TensorFlow import failed: {e}")
     tf = None  # type: ignore
     Model = None  # type: ignore
+except Exception as e:
+    print(f"TensorFlow import failed with unexpected error: {e}")
+    tf = None
+    Model = None
 
 from .audio_preprocess import preprocess_audio_and_get_stats
 from .config import DEFAULT_MODEL_PATH, Settings, load_settings
-from .llm_client import DEFAULT_FALLBACK_MESSAGE, get_llm_feedback
+from .llm_client import DEFAULT_FALLBACK_MESSAGE, get_feedback_and_tags
 from .schemas import AnalysisResult, ChunkSummary
 from .scoring import grade_from_probability, karaoke_score
 from .visualization import plot_user_friendly_dashboard
+from .routines import build_practice_routine
 
 
 def _custom_objects() -> Dict[str, object]:
@@ -65,17 +72,20 @@ def _find_attention_layer(model: Any) -> Optional[Model]:
     return None
 
 
-def _decide_label(prob: float, rms_mean: float, chroma_std: float, settings: Settings) -> Tuple[str, bool]:
-    """Return (label, is_vocal_present)."""
-    if rms_mean < settings.rms_no_vocal_threshold:
-        return "NO_VOCAL", False
-    if chroma_std < settings.chroma_std_background_threshold:
-        return "NO_VOCAL", False
-    if prob >= settings.good_threshold:
-        return "GOOD", True
-    if prob >= settings.soso_threshold:
-        return "SOSO", True
-    return "BAD", True
+def _decide_label(pred_value: float, stats: Dict[str, float], settings: Settings) -> Tuple[str, bool, Optional[str]]:
+    """Return (label, is_vocal_present, reason)."""
+    rms_mean = stats.get("rms_mean", 0.0)
+    chroma_std = stats.get("chroma_std", 0.0)
+    zcr_mean = stats.get("zcr_mean", 1.0) # Default high to avoid false negative if missing
+    # If it's too noisy (high flatness) and low confidence, it's likely noise.
+    # if flatness_mean > settings.flatness_threshold and pred_value < 0.3: # Relaxed from 0.4
+    #      return "NO_VOCAL", False, "HIGH_FLATNESS"
+
+    if pred_value >= settings.good_threshold:
+        return "GOOD", True, None
+    if pred_value >= settings.soso_threshold:
+        return "SOSO", True, None
+    return "BAD", True, None
 
 
 def predict_with_attention_output(
@@ -112,11 +122,83 @@ def predict_with_attention_output(
     rms_batch = []
     chunk_stats = []
     
+    # --- VAD Integration ---
+    try:
+        # Load Silero VAD
+        # We use a global cache or load it here. For simplicity and to avoid reloading every time if possible,
+        # but since this function is called once per file, loading here is okay for now.
+        # Ideally, we should cache it.
+        vad_model, utils = torch.hub.load(repo_or_dir='snakers4/silero-vad',
+                                          model='silero_vad',
+                                          force_reload=False,
+                                          onnx=False) # Use PyTorch version
+        (get_speech_timestamps, _, read_audio, _, _) = utils
+        
+        # Prepare audio for VAD (requires 16k sample rate)
+        y = pre["y"]
+        sr = pre["sr"]
+        
+        # Convert to tensor
+        wav = torch.from_numpy(y).float()
+        
+        # Resample if needed
+        if sr != 16000:
+            import torchaudio.transforms as T
+            resampler = T.Resample(sr, 16000)
+            wav_16k = resampler(wav)
+        else:
+            wav_16k = wav
+
+        # Get speech timestamps
+        # min_speech_duration_ms: minimum duration of speech chunk to be considered speech (Lowered to 250ms for sensitivity)
+        # min_silence_duration_ms: minimum duration of silence to separate speech chunks (Increased to 500ms to group speech better)
+        speech_timestamps = get_speech_timestamps(wav_16k, vad_model, sampling_rate=16000, min_speech_duration_ms=250, min_silence_duration_ms=500)
+        
+        # Helper to check overlap
+        def is_speech(start_sec, end_sec):
+            # start_sec, end_sec are in seconds
+            # speech_timestamps is list of dicts {'start': sample_idx, 'end': sample_idx} in 16k
+            start_sample = int(start_sec * 16000)
+            end_sample = int(end_sec * 16000)
+            
+            # Check overlap
+            chunk_start = int(start_sec * 16000)
+            chunk_end = int(end_sec * 16000)
+            chunk_dur = chunk_end - chunk_start
+            
+            total_overlap = 0
+            for ts in speech_timestamps:
+                ts_start = ts['start']
+                ts_end = ts['end']
+                
+                overlap_start = max(chunk_start, ts_start)
+                overlap_end = min(chunk_end, ts_end)
+                
+                if overlap_start < overlap_end:
+                    total_overlap += (overlap_end - overlap_start)
+            
+            # If overlap is more than 30% of the chunk (relaxed from 70%), consider it speech
+            if chunk_dur > 0:
+                return (total_overlap / chunk_dur) > 0.3
+            return False
+            
+    except Exception as e:
+        print(f"VAD Error: {e}")
+        # Fallback to always True (let other checks decide) or False?
+        # Let's define a dummy is_speech that returns True so we fallback to threshold logic
+        def is_speech(s, e): return True
+
     for chunk in chunks:
         mel, chroma, rms = chunk["inputs"]
         mel_batch.append(mel)
         chroma_batch.append(chroma)
         rms_batch.append(rms)
+        
+        # Update stats with VAD result
+        # We calculate it here and store it in stats so _decide_label can use it
+        is_speech_chunk = is_speech(chunk["start_time"], chunk["end_time"])
+        chunk["stats"]["is_speech_vad"] = 1.0 if is_speech_chunk else 0.0
+        
         chunk_stats.append(chunk["stats"])
 
     # Convert to numpy arrays for batch processing
@@ -164,17 +246,87 @@ def predict_with_attention_output(
             # Fallback to None
             pass
 
+    # --- Comparative Analysis Helpers ---
+    mr_beat_times = np.array(pre.get("mr_beat_times", []))
+
+    def calculate_pitch_accuracy(f0: float, chroma_vector: List[float]) -> Optional[float]:
+        if f0 <= 0 or not chroma_vector:
+            return None
+        # Convert Hz to Chroma Index (0=C, 1=C#, ..., 11=B)
+        # A4 = 440Hz = MIDI 69. C4 = MIDI 60.
+        # midi = 12 * log2(f0/440) + 69
+        try:
+            midi_note = 12 * np.log2(f0 / 440.0) + 69
+            chroma_idx = int(round(midi_note)) % 12
+            # Get the strength of this note in the MR chroma vector
+            # Normalize vector max to 1.0 if not already
+            max_val = max(chroma_vector)
+            if max_val > 0:
+                normalized_vector = [x / max_val for x in chroma_vector]
+                return float(normalized_vector[chroma_idx])
+            return 0.0
+        except Exception:
+            return None
+
+    def calculate_rhythm_accuracy(chunk_start: float, onset_times: List[float], beat_times: np.ndarray) -> Optional[float]:
+        if not onset_times or beat_times.size == 0:
+            return None
+        
+        total_score = 0.0
+        count = 0
+        
+        for rel_onset in onset_times:
+            abs_onset = chunk_start + rel_onset
+            # Find closest beat
+            # We can use searchsorted or just abs diff
+            # Since beat_times is sorted, searchsorted is fast
+            idx = np.searchsorted(beat_times, abs_onset)
+            
+            dist = float('inf')
+            if idx < len(beat_times):
+                dist = min(dist, abs(beat_times[idx] - abs_onset))
+            if idx > 0:
+                dist = min(dist, abs(beat_times[idx-1] - abs_onset))
+            
+            # Score: 1.0 if dist=0, 0.0 if dist >= 0.2s (200ms tolerance)
+            # Linear decay? or Gaussian? Let's use simple linear for interpretability.
+            # tolerance = 0.15s (150ms is standard for "tight" rhythm)
+            tolerance = 0.15
+            if dist <= tolerance:
+                score = 1.0 - (dist / tolerance)
+            else:
+                score = 0.0
+            
+            total_score += score
+            count += 1
+            
+        return total_score / count if count > 0 else 0.0
+
     # Process results
     for i, chunk in enumerate(chunks):
         pred_value = float(predictions[i])
         stats = chunk_stats[i]
         
-        label, is_vocal = _decide_label(pred_value, stats["rms_mean"], stats["chroma_std"], settings)
+        label, is_vocal, reason = _decide_label(pred_value, stats, settings)
         
         att_score = attention_scores[i] if is_vocal else None
 
         if is_vocal:
             vocal_probs.append(pred_value)
+            
+        # Comparative Analysis
+        pitch_acc = None
+        rhythm_acc = None
+        
+        if is_vocal:
+            # Pitch Accuracy
+            f0 = stats.get("f0_mean", 0.0)
+            mr_chroma = stats.get("mr_chroma_vector", [])
+            pitch_acc = calculate_pitch_accuracy(f0, mr_chroma)
+            
+            # Rhythm Accuracy
+            onsets = stats.get("onset_times", [])
+            rhythm_acc = calculate_rhythm_accuracy(chunk["start_time"], onsets, mr_beat_times)
 
         chunk_summaries.append(
             ChunkSummary(
@@ -185,8 +337,31 @@ def predict_with_attention_output(
                 confidence=pred_value if is_vocal else 0.0,
                 attention=[att_score] if att_score is not None else None,
                 stats=stats,
+                no_vocal_reason=reason,
+                pitch_accuracy=pitch_acc,
+                rhythm_accuracy=rhythm_acc
             )
         )
+
+    # --- Log NO_VOCAL reasons for debugging ---
+    no_vocal_details = {}
+    for c in chunk_summaries:
+        if c.label == "NO_VOCAL" and c.no_vocal_reason:
+            if c.no_vocal_reason not in no_vocal_details:
+                no_vocal_details[c.no_vocal_reason] = []
+            no_vocal_details[c.no_vocal_reason].append(f"#{c.chunk_id}({c.start_time:.1f}s)")
+    
+    if no_vocal_details:
+        print("\n[NO_VOCAL Analysis Report]")
+        for reason, details in no_vocal_details.items():
+            count = len(details)
+            details_str = ", ".join(details[:10]) # Show max 10 to avoid clutter
+            if count > 10:
+                details_str += f", ... (+{count-10} more)"
+            print(f"  - {reason}: {count} chunks -> {details_str}")
+    else:
+        print("\n[NO_VOCAL Analysis Report] No chunks were classified as NO_VOCAL.")
+    # ------------------------------------------
 
     if vocal_probs:
         avg_prob = float(np.mean(vocal_probs))
@@ -201,40 +376,253 @@ def predict_with_attention_output(
         grade = "NO_VOCAL"
         score = 0
 
-        # Generate user-friendly dashboard image
-    import uuid
+    # Smoothing Helper
+    def smooth_data(data: list, window_size: int = 3) -> list:
+        if not data: return []
+        smoothed = []
+        for i in range(len(data)):
+            start = max(0, i - window_size // 2)
+            end = min(len(data), i + window_size // 2 + 1)
+            window = data[start:end]
+            smoothed.append(sum(window) / len(window))
+        return smoothed
 
-    static_dir = settings.base_dir / "static" / "dashboards"
-    static_dir.mkdir(parents=True, exist_ok=True)
+    # Apply smoothing to raw values before stats calculation if possible
+    # However, we need to smooth per chunk sequence.
+    # Let's extract raw sequences, smooth them, and put them back.
+    
+    # Extract sequences (preserving order)
+    f0_seq = [c.stats.get("f0_mean", 0.0) for c in chunk_summaries]
+    rms_seq = [c.stats.get("rms_mean", 0.0) for c in chunk_summaries]
+    onset_seq = [c.stats.get("onset_count", 0.0) for c in chunk_summaries]
+    
+    # Smooth sequences
+    f0_smooth = smooth_data(f0_seq)
+    rms_smooth = smooth_data(rms_seq)
+    onset_smooth = smooth_data(onset_seq)
+    
+    # Re-calculate global stats based on smoothed data (filtering out zeros for pitch)
+    valid_f0 = [x for x in f0_smooth if x > 0]
+    
+    f0_mean_global = np.mean(valid_f0) if valid_f0 else 0.0
+    f0_std_global = np.std(valid_f0) if valid_f0 else 0.0
+    
+    rms_mean_global = np.mean(rms_smooth) if rms_smooth else 0.0
+    rms_std_global = np.std(rms_smooth) if rms_smooth else 0.0
+    
+    onset_mean_global = np.mean(onset_smooth) if onset_smooth else 0.0
+    onset_std_global = np.std(onset_smooth) if onset_smooth else 0.0
 
-    dashboard_filename = f"user_dashboard_{uuid.uuid4()}.png"
-    dashboard_path = static_dir / dashboard_filename
+    def categorize_level(v: float, mean: float, std: float) -> str:
+        if v <= mean - 1.5 * std: return "VERY_LOW"
+        if v <= mean - 0.5 * std: return "LOW"
+        if v <= mean + 0.5 * std: return "MID"
+        if v <= mean + 1.5 * std: return "HIGH"
+        return "VERY_HIGH"
 
-    # ChunkSummary -> dict 로 변환
-    chunk_info_dicts = [
-        {
-            "chunk_id": c.chunk_id,
-            "start_time": c.start_time,
-            "end_time": c.end_time,
-            "label": c.label,
-            "attention": c.attention,
-            "stats": c.stats,
-        }
-        for c in chunk_summaries
-    ]
+    for i, c in enumerate(chunk_summaries):
+        # Use smoothed values for categorization
+        c.pitch_level = categorize_level(f0_smooth[i], f0_mean_global, f0_std_global)
+        c.volume_level = categorize_level(rms_smooth[i], rms_mean_global, rms_std_global)
+            # We want mean absolute attention per sample
+            # axis=(1, 2) if 3D, axis=1 if 2D. 
+            # Let's check the shape safely.
+            if att_outputs.ndim == 3:
+                # (batch, time, units) -> mean over time and units
+                att_means = np.mean(np.abs(att_outputs), axis=(1, 2))
+            elif att_outputs.ndim == 2:
+                att_means = np.mean(np.abs(att_outputs), axis=1)
+            else:
+                att_means = np.mean(np.abs(att_outputs))
+                
+            attention_scores = [float(x) for x in att_means]
+        except Exception as e:
+            print(f"Batch attention extraction failed: {e}")
+            # Fallback to None
+            pass
 
-    try:
-        plot_user_friendly_dashboard(
-            chunk_info=chunk_info_dicts,
-            overall_score=score,
-            output_path=dashboard_path,
-            settings=settings,
+    # --- Comparative Analysis Helpers ---
+    mr_beat_times = np.array(pre.get("mr_beat_times", []))
+
+    def calculate_pitch_accuracy(f0: float, chroma_vector: List[float]) -> Optional[float]:
+        if f0 <= 0 or not chroma_vector:
+            return None
+        # Convert Hz to Chroma Index (0=C, 1=C#, ..., 11=B)
+        # A4 = 440Hz = MIDI 69. C4 = MIDI 60.
+        # midi = 12 * log2(f0/440) + 69
+        try:
+            midi_note = 12 * np.log2(f0 / 440.0) + 69
+            chroma_idx = int(round(midi_note)) % 12
+            # Get the strength of this note in the MR chroma vector
+            # Normalize vector max to 1.0 if not already
+            max_val = max(chroma_vector)
+            if max_val > 0:
+                normalized_vector = [x / max_val for x in chroma_vector]
+                return float(normalized_vector[chroma_idx])
+            return 0.0
+        except Exception:
+            return None
+
+    def calculate_rhythm_accuracy(chunk_start: float, onset_times: List[float], beat_times: np.ndarray) -> Optional[float]:
+        if not onset_times or beat_times.size == 0:
+            return None
+        
+        total_score = 0.0
+        count = 0
+        
+        for rel_onset in onset_times:
+            abs_onset = chunk_start + rel_onset
+            # Find closest beat
+            # We can use searchsorted or just abs diff
+            # Since beat_times is sorted, searchsorted is fast
+            idx = np.searchsorted(beat_times, abs_onset)
+            
+            dist = float('inf')
+            if idx < len(beat_times):
+                dist = min(dist, abs(beat_times[idx] - abs_onset))
+            if idx > 0:
+                dist = min(dist, abs(beat_times[idx-1] - abs_onset))
+            
+            # Score: 1.0 if dist=0, 0.0 if dist >= 0.2s (200ms tolerance)
+            # Linear decay? or Gaussian? Let's use simple linear for interpretability.
+            # tolerance = 0.15s (150ms is standard for "tight" rhythm)
+            tolerance = 0.15
+            if dist <= tolerance:
+                score = 1.0 - (dist / tolerance)
+            else:
+                score = 0.0
+            
+            total_score += score
+            count += 1
+            
+        return total_score / count if count > 0 else 0.0
+
+    # Process results
+    for i, chunk in enumerate(chunks):
+        pred_value = float(predictions[i])
+        stats = chunk_stats[i]
+        
+        label, is_vocal, reason = _decide_label(pred_value, stats, settings)
+        
+        att_score = attention_scores[i] if is_vocal else None
+
+        if is_vocal:
+            vocal_probs.append(pred_value)
+            
+        # Comparative Analysis
+        pitch_acc = None
+        rhythm_acc = None
+        
+        if is_vocal:
+            # Pitch Accuracy
+            f0 = stats.get("f0_mean", 0.0)
+            mr_chroma = stats.get("mr_chroma_vector", [])
+            pitch_acc = calculate_pitch_accuracy(f0, mr_chroma)
+            
+            # Rhythm Accuracy
+            onsets = stats.get("onset_times", [])
+            rhythm_acc = calculate_rhythm_accuracy(chunk["start_time"], onsets, mr_beat_times)
+
+        chunk_summaries.append(
+            ChunkSummary(
+                chunk_id=chunk["chunk_id"],
+                start_time=chunk["start_time"],
+                end_time=chunk["end_time"],
+                label=label,
+                confidence=pred_value if is_vocal else 0.0,
+                attention=[att_score] if att_score is not None else None,
+                stats=stats,
+                no_vocal_reason=reason,
+                pitch_accuracy=pitch_acc,
+                rhythm_accuracy=rhythm_acc
+            )
         )
-        dashboard_url: Optional[str] = f"/static/dashboards/{dashboard_filename}"
-    except Exception as e:
-        print(f"Visualization Error: {e}")
-        dashboard_url = None
 
+    # --- Log NO_VOCAL reasons for debugging ---
+    no_vocal_details = {}
+    for c in chunk_summaries:
+        if c.label == "NO_VOCAL" and c.no_vocal_reason:
+            if c.no_vocal_reason not in no_vocal_details:
+                no_vocal_details[c.no_vocal_reason] = []
+            no_vocal_details[c.no_vocal_reason].append(f"#{c.chunk_id}({c.start_time:.1f}s)")
+    
+    if no_vocal_details:
+        print("\n[NO_VOCAL Analysis Report]")
+        for reason, details in no_vocal_details.items():
+            count = len(details)
+            details_str = ", ".join(details[:10]) # Show max 10 to avoid clutter
+            if count > 10:
+                details_str += f", ... (+{count-10} more)"
+            print(f"  - {reason}: {count} chunks -> {details_str}")
+    else:
+        print("\n[NO_VOCAL Analysis Report] No chunks were classified as NO_VOCAL.")
+    # ------------------------------------------
+
+    if vocal_probs:
+        avg_prob = float(np.mean(vocal_probs))
+        good_ratio = (
+            sum(1 for c in chunk_summaries if c.label == "GOOD") /
+            max(1, sum(1 for c in chunk_summaries if c.label != "NO_VOCAL"))
+        )
+        grade = grade_from_probability(avg_prob)
+        score = karaoke_score(avg_prob, good_ratio)
+    else:
+        avg_prob = 0.0
+        grade = "NO_VOCAL"
+        score = 0
+
+    # Smoothing Helper
+    def smooth_data(data: list, window_size: int = 3) -> list:
+        if not data: return []
+        smoothed = []
+        for i in range(len(data)):
+            start = max(0, i - window_size // 2)
+            end = min(len(data), i + window_size // 2 + 1)
+            window = data[start:end]
+            smoothed.append(sum(window) / len(window))
+        return smoothed
+
+    # Apply smoothing to raw values before stats calculation if possible
+    # However, we need to smooth per chunk sequence.
+    # Let's extract raw sequences, smooth them, and put them back.
+    
+    # Extract sequences (preserving order)
+    f0_seq = [c.stats.get("f0_mean", 0.0) for c in chunk_summaries]
+    rms_seq = [c.stats.get("rms_mean", 0.0) for c in chunk_summaries]
+    onset_seq = [c.stats.get("onset_count", 0.0) for c in chunk_summaries]
+    
+    # Smooth sequences
+    f0_smooth = smooth_data(f0_seq)
+    rms_smooth = smooth_data(rms_seq)
+    onset_smooth = smooth_data(onset_seq)
+    
+    # Re-calculate global stats based on smoothed data (filtering out zeros for pitch)
+    valid_f0 = [x for x in f0_smooth if x > 0]
+    
+    f0_mean_global = np.mean(valid_f0) if valid_f0 else 0.0
+    f0_std_global = np.std(valid_f0) if valid_f0 else 0.0
+    
+    rms_mean_global = np.mean(rms_smooth) if rms_smooth else 0.0
+    rms_std_global = np.std(rms_smooth) if rms_smooth else 0.0
+    
+    onset_mean_global = np.mean(onset_smooth) if onset_smooth else 0.0
+    onset_std_global = np.std(onset_smooth) if onset_smooth else 0.0
+
+    def categorize_level(v: float, mean: float, std: float) -> str:
+        if v <= mean - 1.5 * std: return "VERY_LOW"
+        if v <= mean - 0.5 * std: return "LOW"
+        if v <= mean + 0.5 * std: return "MID"
+        if v <= mean + 1.5 * std: return "HIGH"
+        return "VERY_HIGH"
+
+    for i, c in enumerate(chunk_summaries):
+        # Use smoothed values for categorization
+        c.pitch_level = categorize_level(f0_smooth[i], f0_mean_global, f0_std_global)
+        c.volume_level = categorize_level(rms_smooth[i], rms_mean_global, rms_std_global)
+        c.tempo_level = categorize_level(onset_smooth[i], onset_mean_global, onset_std_global)
+
+    # Visualization generation disabled for client-side rendering
+    dashboard_url = None
 
     # Create result object with placeholder feedback
     result = AnalysisResult(
@@ -246,12 +634,29 @@ def predict_with_attention_output(
         chunk_summary=chunk_summaries,
     )
 
-    # Generate feedback using the result object
+    # Generate feedback and tags using the result object
     # We pass the filename part of the path for the prompt
     filename = Path(audio_path).name
-    feedback = get_llm_feedback(result, filename)
     
-    # Update feedback
+    # Filter out NO_VOCAL chunks for feedback generation to avoid confusion
+    vocal_chunks = [c for c in chunk_summaries if c.label != "NO_VOCAL"]
+    feedback_result = AnalysisResult(
+        grade=result.grade,
+        score=result.score,
+        prob=result.prob,
+        feedback="",
+        dashboard_url=result.dashboard_url,
+        chunk_summary=vocal_chunks,
+    )
+    
+    feedback, tags = get_feedback_and_tags(feedback_result, filename)
+    
+    # Generate practice routine based on tags
+    practice_routine = build_practice_routine(tags)
+
+    # Update result
     result.feedback = feedback
+    result.tags = tags
+    result.practice_routine = practice_routine
 
     return result
